@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Optimized Garbage Collection</title>
+    <style>
+        body { font-family: Arial; text-align: center; }
+
+        canvas {
+            border: 2px solid black;
+            margin-top: 20px;
+        }
+
+        button {
+            padding: 10px 20px;
+            font-size: 16px;
+        }
+
+        /* ✅ Tooltip (NO flicker) */
+        #tooltip {
+            position: absolute;
+            background: rgba(0,0,0,0.75);
+            color: white;
+            padding: 5px 8px;
+            border-radius: 5px;
+            font-size: 14px;
+            pointer-events: none;
+            display: none;
+        }
+    </style>
+</head>
+
+<body>
+
+<h1>🚛 Optimized Garbage Collection</h1>
+<button onclick="runSim()">Run Simulation</button>
+
+<canvas id="map" width="800" height="600"></canvas>
+<div id="tooltip"></div>
+
+<script>
+
+let currentData = null;
+let screenBins = [];
+
+// 🗺️ MAP IMAGE
+let mapImage = new Image();
+mapImage.src = "/static/map.png"; // place your map here
+
+function runSim() {
+    fetch('/run')
+    .then(res => res.json())
+    .then(data => {
+        currentData = data;
+        draw(data);
+    });
+}
+
+function draw(data) {
+    const canvas = document.getElementById("map");
+    const ctx = canvas.getContext("2d");
+
+    screenBins = [];
+
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+
+    data.bins.forEach(bin => {
+        minX = Math.min(minX, bin.x);
+        maxX = Math.max(maxX, bin.x);
+        minY = Math.min(minY, bin.y);
+        maxY = Math.max(maxY, bin.y);
+    });
+
+    // 🗺️ DRAW MAP (NO DISTORTION)
+    function drawMapBackground() {
+        let imgRatio = mapImage.width / mapImage.height;
+        let canvasRatio = canvas.width / canvas.height;
+
+        let drawWidth, drawHeight, offsetX, offsetY;
+
+        if (imgRatio > canvasRatio) {
+            drawWidth = canvas.width;
+            drawHeight = canvas.width / imgRatio;
+            offsetX = 0;
+            offsetY = (canvas.height - drawHeight) / 2;
+        } else {
+            drawHeight = canvas.height;
+            drawWidth = canvas.height * imgRatio;
+            offsetY = 0;
+            offsetX = (canvas.width - drawWidth) / 2;
+        }
+
+        ctx.drawImage(mapImage, offsetX, offsetY, drawWidth, drawHeight);
+
+        return { drawWidth, drawHeight, offsetX, offsetY };
+    }
+
+    let { drawWidth, drawHeight, offsetX, offsetY } = drawMapBackground();
+
+    let scaleX = drawWidth / (maxX - minX + 1);
+    let scaleY = drawHeight / (maxY - minY + 1);
+    let scale = Math.min(scaleX, scaleY);
+
+    function mapX(x) { return (x - minX) * scale + offsetX; }
+    function mapY(y) { return (y - minY) * scale + offsetY; }
+
+    // store screen bins
+    data.bins.forEach(bin => {
+        screenBins.push({
+            id: bin.id,
+            fill: bin.fill,
+            x: mapX(bin.x),
+            y: mapY(bin.y)
+        });
+    });
+
+    function drawStatic() {
+        ctx.clearRect(0,0,canvas.width,canvas.height);
+
+        // 🗺️ map
+        drawMapBackground();
+
+        // 🔗 connect to k nearest neighbors
+        ctx.strokeStyle = "#ddd";
+        ctx.lineWidth = 1;
+
+        let k = 5;
+
+        for (let i = 0; i < data.bins.length; i++) {
+            let b1 = data.bins[i];
+
+            let distances = [];
+
+            for (let j = 0; j < data.bins.length; j++) {
+                if (i === j) continue;
+
+                let b2 = data.bins[j];
+
+                let dx = mapX(b1.x) - mapX(b2.x);
+                let dy = mapY(b1.y) - mapY(b2.y);
+                let dist = Math.sqrt(dx*dx + dy*dy);
+
+                distances.push({ index: j, dist: dist });
+            }
+
+            distances.sort((a, b) => a.dist - b.dist);
+
+            for (let n = 0; n < k && n < distances.length; n++) {
+                let j = distances[n].index;
+                let b2 = data.bins[j];
+
+                ctx.beginPath();
+                ctx.moveTo(mapX(b1.x), mapY(b1.y));
+                ctx.lineTo(mapX(b2.x), mapY(b2.y));
+                ctx.stroke();
+            }
+        }
+
+        // bins
+        data.bins.forEach(bin=>{
+            let color = bin.fill>=70?"red":bin.fill>=50?"orange":"green";
+            ctx.beginPath();
+            ctx.arc(mapX(bin.x), mapY(bin.y), 8, 0, 2*Math.PI);
+            ctx.fillStyle=color;
+            ctx.fill();
+        });
+
+        // depot
+        ctx.beginPath();
+        ctx.arc(mapX(0), mapY(0), 10, 0, 2*Math.PI);
+        ctx.fillStyle="black";
+        ctx.fill();
+    }
+
+    function drawPath(){
+        ctx.strokeStyle="blue";
+        ctx.lineWidth=3;
+
+        ctx.beginPath();
+        ctx.moveTo(mapX(0), mapY(0));
+
+        data.route.forEach(id=>{
+            let b=data.bins.find(x=>x.id===id);
+            if(b) ctx.lineTo(mapX(b.x), mapY(b.y));
+        });
+
+        ctx.lineTo(mapX(0), mapY(0));
+        ctx.stroke();
+    }
+
+    drawStatic();
+    drawPath();
+
+    // 🚛 truck path
+    let points=[{x:mapX(0),y:mapY(0)}];
+
+    data.route.forEach(id=>{
+        let b=data.bins.find(bin=>bin.id===id);
+        if(b) points.push({x:mapX(b.x),y:mapY(b.y)});
+    });
+
+    points.push({x:mapX(0),y:mapY(0)});
+
+    animateTruck(ctx, points, drawStatic, drawPath);
+}
+
+// 🚛 animation
+function animateTruck(ctx, points, drawStatic, drawPath){
+    let i=0, t=0;
+
+    function step(){
+        if(i>=points.length-1) return;
+
+        drawStatic();
+        drawPath();
+
+        let p1=points[i], p2=points[i+1];
+
+        let x = p1.x + (p2.x - p1.x) * t;
+        let y = p1.y + (p2.y - p1.y) * t;
+
+        ctx.font="20px Arial";
+        ctx.fillText("🚛", x-10, y+5);
+
+        t += 0.01; // smoother slower
+        if(t>=1){ t=0; i++; }
+
+        requestAnimationFrame(step);
+    }
+    step();
+}
+
+// 🧠 hover tooltip (NO redraw)
+const canvas = document.getElementById("map");
+const tooltip = document.getElementById("tooltip");
+
+canvas.addEventListener("mousemove", function(e){
+    if(!currentData) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+
+    let found=null;
+
+    for(let b of screenBins){
+        let dx=mx-b.x, dy=my-b.y;
+        if(Math.sqrt(dx*dx+dy*dy)<10){
+            found=b;
+            break;
+        }
+    }
+
+    if(found){
+        tooltip.style.display="block";
+        tooltip.style.left = (e.pageX + 10) + "px";
+        tooltip.style.top = (e.pageY - 20) + "px";
+        tooltip.innerHTML = `Bin ${found.id} (${found.fill}%)`;
+    } else {
+        tooltip.style.display="none";
+    }
+});
+
+</script>
+</body>
+</html>
